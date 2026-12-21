@@ -13,8 +13,8 @@ secrets/
 .streamlit/secrets.toml
 
 # Generated data and outputs (reproducible from configs + seeds)
-data/
-outputs/
+/data/
+/outputs/
 *.parquet
 *.feather
 *.csv
