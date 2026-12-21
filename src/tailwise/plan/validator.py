@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from tailwise.data.schema import MIN_PER_DAY, Scenario
+from tailwise.data.schema import MIN_PER_DAY, Scenario, night_of
 from tailwise.plan.types import FleetState, Plan, TailState
 
 _EPS = 1e-6
@@ -102,19 +102,18 @@ def replay(scenario: Scenario, plan: Plan, state0: FleetState) -> ReplayResult:
     cancelled = window.drop(index=asg["flight_id"]).reset_index()
 
     # Hangar capacity.
-    cap = scenario.capacity.set_index("day")
     checks = plan.checks[plan.checks["tail"].isin(state0)]
     a_per_day = checks[checks["check"] == "A"].groupby("day").size()
     for day, n in a_per_day.items():
-        slots = int(cap.at[day, "a_slots"]) if day in cap.index else 0
+        slots = scenario.a_slots(int(day))
         if n > slots:
-            violations.append(f"day {day}: {n} A-checks but {slots} line-hangar slots")
+            violations.append(f"night {day}: {n} A-checks but {slots} line-hangar slots")
     c_load: dict[int, int] = defaultdict(int)
     for r in checks[checks["check"] == "C"].itertuples():
         for d in range(r.day, r.day + c_cfg.duration_days):
             c_load[d] += 1
     for day, n in sorted(c_load.items()):
-        slots = int(cap.at[day, "c_slots"]) if day in cap.index else 0
+        slots = scenario.c_slots(day)
         if n > slots:
             violations.append(f"day {day}: {n} aircraft in C-check but {slots} heavy slots")
 
@@ -174,8 +173,9 @@ def replay(scenario: Scenario, plan: Plan, state0: FleetState) -> ReplayResult:
                     continue
                 if st.location != hub:
                     violations.append(f"{where}: {kind}-check at {st.location}, not at hub")
-                if r.start_min // MIN_PER_DAY != r.day:
-                    violations.append(f"{where}: {kind}-check start is not on its day {r.day}")
+                on = night_of(int(r.start_min)) if kind == "A" else r.start_min // MIN_PER_DAY
+                if on != r.day:
+                    violations.append(f"{where}: {kind}-check start is not in its slot {r.day}")
                 records.append(
                     CheckRecord(
                         tail,

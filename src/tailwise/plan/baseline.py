@@ -7,8 +7,8 @@ It works the way a planner with a spreadsheet might, one day at a time:
    free for the whole check.
 2. **A-checks.** At 00:00, any tail close to its A-check limit (fewer than
    ``a_due_fh_buffer`` FH or ``a_due_cycle_buffer`` cycles left) that is at the hub
-   and ready by 06:00 gets an A-check right away, if a line-hangar slot is free that
-   day. It starts flying again once the check ends.
+   and ready by 06:00 gets an A-check right away (it counts against the hangar slot of
+   the night before), if a slot is free. It starts flying again once the check ends.
 3. **Flights**, in departure order. Each flight gets a tail of the right type that is
    at the departure station, ready in time and legal for the flight. Among those,
    tails due for a check are kept off flights that night-stop at a spoke (so they end
@@ -56,13 +56,7 @@ def greedy_plan(
     hub = cfg.network.hub
     a_cfg, c_cfg, rules = cfg.maintenance.a_check, cfg.maintenance.c_check, cfg.baseline
     turn = {t.name: t.min_turn_min for t in cfg.fleet.types}
-    cap = scenario.capacity.set_index("day")
-
-    def a_slots(day: int) -> int:
-        return int(cap.at[day, "a_slots"]) if day in cap.index else a_cfg.slots_per_night
-
-    def c_slots(day: int) -> int:
-        return int(cap.at[day, "c_slots"]) if day in cap.index else c_cfg.slots
+    c_slots = scenario.c_slots
 
     f = scenario.flights
     window = f[(f["day"] >= start_day) & (f["day"] < end_day)].sort_values("dep_min")
@@ -123,16 +117,18 @@ def greedy_plan(
                 state[tail] = st.evolve(ready_min=end, c_reset_day=day + c_cfg.duration_days)
 
         # 2. A-checks, least interval left first.
+        # Checks start between 00:00 and 06:00, i.e. on the night before ``day``.
+        night = day - 1
         used = 0
         for tail in sorted(state, key=lambda t: a_left(state[t])):
             st = state[tail]
-            if used >= a_slots(day):
+            if used >= scenario.a_slots(night):
                 break
             if a_due(st) and st.location == hub and st.ready_min <= ready_cutoff:
                 start = max(st.ready_min, day0)
                 end = start + a_cfg.duration_min
                 checks.append(
-                    {"tail": tail, "check": "A", "day": day, "start_min": start, "end_min": end}
+                    {"tail": tail, "check": "A", "day": night, "start_min": start, "end_min": end}
                 )
                 state[tail] = st.evolve(ready_min=end, fh=0.0, cycles=0)
                 used += 1

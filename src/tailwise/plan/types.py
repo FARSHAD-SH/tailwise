@@ -76,7 +76,8 @@ class Plan:
         assignments: ``flight_id -> tail``. Flights of the covered days that are missing
             here are cancelled.
         checks: One row per check, see ``CHECK_COLUMNS``. ``check`` is ``"A"`` or
-            ``"C"``; ``day`` is the day the check starts.
+            ``"C"``. For a C-check ``day`` is the day it starts (at 00:00). For an
+            A-check it is the *night* (see :func:`tailwise.data.schema.night_of`).
         planner: Name of the planner that made the plan.
         info: Free-form solver information (solve time, gap, status, ...).
 

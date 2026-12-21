@@ -14,6 +14,15 @@ import pandas as pd
 from tailwise.config import Config
 
 MIN_PER_DAY = 1440
+NIGHT_OFFSET_MIN = 720
+"""An A-check on night ``n`` starts in ``[1440 n + 720, 1440 (n + 1) + 720)``: from noon
+on day ``n`` to noon on day ``n + 1``."""
+
+
+def night_of(start_min: int) -> int:
+    """Night index an A-check starting at ``start_min`` belongs to."""
+    return (start_min - NIGHT_OFFSET_MIN) // MIN_PER_DAY
+
 
 STATIONS_COLUMNS = ["station", "is_hub", "distance_km"]
 FLIGHTS_COLUMNS = [
@@ -39,6 +48,7 @@ FLEET_COLUMNS = [
     "total_cycles",
 ]
 CAPACITY_COLUMNS = ["day", "weekday", "a_slots", "c_slots"]
+"""``a_slots`` is for the night that starts on ``day`` (see :func:`night_of`)."""
 LINES_COLUMNS = ["flight_id", "line_id", "ac_type"]
 
 _TABLES = ("stations", "flights", "fleet", "capacity", "reference_lines")
@@ -74,6 +84,19 @@ class Scenario:
         for name in _TABLES:
             getattr(self, name).to_parquet(out / f"{name}.parquet", index=False)
         return out
+
+    def a_slots(self, night: int) -> int:
+        """Line-hangar slots on night ``night`` (from the table, else from the config)."""
+        row = self.capacity.loc[self.capacity["day"] == night, "a_slots"]
+        if not row.empty:
+            return int(row.iloc[0])
+        a = self.config.maintenance.a_check
+        return 0 if night % 7 in a.closed_weekdays else a.slots_per_night
+
+    def c_slots(self, day: int) -> int:
+        """Heavy-hangar places on day ``day`` (from the table, else from the config)."""
+        row = self.capacity.loc[self.capacity["day"] == day, "c_slots"]
+        return int(row.iloc[0]) if not row.empty else self.config.maintenance.c_check.slots
 
     @classmethod
     def load(cls, config: Config, directory: str | Path) -> Scenario:

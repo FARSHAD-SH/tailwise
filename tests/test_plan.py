@@ -121,7 +121,7 @@ def test_baseline_schedules_due_checks(small_scenario):
     res = replay(small_scenario, plan, s0)
     assert res.ok, res.violations
     got = {(r.tail, r.check, r.day) for r in res.checks}
-    assert (a_tail, "A", 0) in got
+    assert (a_tail, "A", -1) in got
     assert (c_tail, "C", 0) in got
     assert final[c_tail].c_reset_day == cfg.maintenance.c_check.duration_days
     k = compute_kpis(small_scenario, plan, s0, result=res)
