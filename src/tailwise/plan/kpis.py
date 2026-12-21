@@ -41,14 +41,29 @@ class PlanKPIs:
     tail_swaps: int
     """Flights given a different tail than in the reference plan (0 without one)."""
     cost_cancel: float
-    cost_checks: float
+    """Cancelled flights x ``costs.cancel_flight``."""
+    cost_maintenance: float
+    """Interval used up: (FH flown + A waste) x A rate + C waste days x C rate. Calendar
+    time passing is the same for every plan, so it is left out."""
     cost_waste: float
+    """The early-check part of ``cost_maintenance``."""
     cost_swaps: float
     cost_total: float
+    """``cost_cancel + cost_maintenance + cost_swaps``."""
 
     def as_dict(self) -> dict[str, object]:
         """Plain dict, e.g. for a DataFrame row."""
         return asdict(self)
+
+
+def a_rate_per_fh(cfg) -> float:
+    """Value of one flight hour of A-check interval."""
+    return cfg.maintenance.a_check.cost / cfg.maintenance.a_check.fh_limit
+
+
+def c_rate_per_day(cfg) -> float:
+    """Value of one calendar day of C-check interval."""
+    return cfg.maintenance.c_check.cost / cfg.maintenance.c_check.day_limit
 
 
 def _grounded(snap_state, day: int, cfg, min_block_h: float) -> bool:
@@ -107,8 +122,10 @@ def compute_kpis(
     swaps = count_swaps(plan, reference)
     n_cancel = len(res.cancelled)
     cost_cancel = n_cancel * costs.cancel_flight
-    cost_checks = len(a_recs) * a_cfg.cost + len(c_recs) * c_cfg.cost
-    cost_waste = a_waste * costs.a_waste_per_fh + c_waste * costs.c_waste_per_day
+    a_rate, c_rate = a_rate_per_fh(cfg), c_rate_per_day(cfg)
+    flown_fh = res.flown["block_min"].sum() / 60.0
+    cost_waste = a_waste * a_rate + c_waste * c_rate
+    cost_maintenance = flown_fh * a_rate + cost_waste
     cost_swaps = swaps * costs.tail_swap
 
     return PlanKPIs(
@@ -124,15 +141,13 @@ def compute_kpis(
         c_waste_days=int(c_waste),
         tail_days_grounded=grounded,
         availability=availability,
-        block_h_per_tail_day=res.flown["block_min"].sum() / 60.0 / n_tail_days
-        if n_tail_days
-        else 0.0,
+        block_h_per_tail_day=flown_fh / n_tail_days if n_tail_days else 0.0,
         tail_swaps=swaps,
         cost_cancel=cost_cancel,
-        cost_checks=cost_checks,
+        cost_maintenance=cost_maintenance,
         cost_waste=cost_waste,
         cost_swaps=cost_swaps,
-        cost_total=cost_cancel + cost_checks + cost_waste + cost_swaps,
+        cost_total=cost_cancel + cost_maintenance + cost_swaps,
     )
 
 

@@ -127,4 +127,9 @@ def test_baseline_schedules_due_checks(small_scenario):
     k = compute_kpis(small_scenario, plan, s0, result=res)
     assert k.tail_days_grounded == 0
     assert k.a_waste_fh == pytest.approx(5.0)
+    a, c = cfg.maintenance.a_check, cfg.maintenance.c_check
+    c_waste = 2  # the C-check was done 2 days before its limit
+    assert k.cost_waste == pytest.approx(5.0 * a.cost / a.fh_limit + c_waste * c.cost / c.day_limit)
+    flown_h = res.flown["block_min"].sum() / 60
+    assert k.cost_maintenance == pytest.approx(flown_h * a.cost / a.fh_limit + k.cost_waste)
     assert 0 < k.availability < 1

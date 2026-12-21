@@ -128,17 +128,23 @@ class PlanningConfig:
 class CostConfig:
     """Cost weights shared by every planner and by the KPIs (unitless cost units).
 
-    Check costs themselves are in :class:`MaintenanceConfig`.
+    Maintenance is valued by the check interval it uses up: an A-check costing
+    ``a_check.cost`` buys ``a_check.fh_limit`` flight hours, so every flight hour flown
+    and every hour thrown away by checking early costs ``cost / fh_limit``. The same
+    holds for C-checks per calendar day. This way, pushing a check past the end of
+    the horizon does not look cheaper than doing it on time.
     """
 
     cancel_flight: float = 20_000.0
     """Penalty for each flight left without an aircraft."""
-    a_waste_per_fh: float = 25.0
-    """Cost per unused flight hour when an A-check is done early (A cost / FH limit)."""
-    c_waste_per_day: float = 340.0
-    """Cost per unused calendar day when a C-check is done early (C cost / day limit)."""
     tail_swap: float = 1_000.0
     """Cost of moving a flight to a different tail than in the previous plan."""
+    terminal_a_buffer_fh: float = 30.0
+    """MILP only: tails ending a window with less A-interval than this are penalised."""
+    terminal_c_buffer_days: int = 7
+    """MILP only: tails whose C-check falls due this soon after a window are penalised."""
+    terminal_penalty: float = 10_000.0
+    """MILP only: penalty for a tail fully inside one of the terminal buffers."""
 
 
 @dataclass(frozen=True)
