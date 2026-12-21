@@ -125,6 +125,35 @@ class PlanningConfig:
 
 
 @dataclass(frozen=True)
+class CostConfig:
+    """Cost weights shared by every planner and by the KPIs (unitless cost units).
+
+    Check costs themselves are in :class:`MaintenanceConfig`.
+    """
+
+    cancel_flight: float = 20_000.0
+    """Penalty for each flight left without an aircraft."""
+    a_waste_per_fh: float = 25.0
+    """Cost per unused flight hour when an A-check is done early (A cost / FH limit)."""
+    c_waste_per_day: float = 340.0
+    """Cost per unused calendar day when a C-check is done early (C cost / day limit)."""
+    tail_swap: float = 1_000.0
+    """Cost of moving a flight to a different tail than in the previous plan."""
+
+
+@dataclass(frozen=True)
+class BaselineConfig:
+    """Rules of the greedy baseline planner."""
+
+    a_due_fh_buffer: float = 25.0
+    """A tail counts as A-check due when it has fewer flight hours than this left."""
+    a_due_cycle_buffer: int = 16
+    """... or fewer cycles than this left."""
+    c_due_day_buffer: int = 3
+    """A tail counts as C-check due when this many days or fewer are left."""
+
+
+@dataclass(frozen=True)
 class PathsConfig:
     """Where generated data and outputs go, relative to the working directory."""
 
@@ -143,6 +172,8 @@ class Config:
     fleet: FleetConfig = field(default_factory=FleetConfig)
     maintenance: MaintenanceConfig = field(default_factory=MaintenanceConfig)
     planning: PlanningConfig = field(default_factory=PlanningConfig)
+    costs: CostConfig = field(default_factory=CostConfig)
+    baseline: BaselineConfig = field(default_factory=BaselineConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
 
     @property
