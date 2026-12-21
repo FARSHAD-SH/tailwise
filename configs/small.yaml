@@ -1,0 +1,22 @@
+# Small instance for tests and quick demos: solves in seconds.
+name: small
+seed: 7
+
+network:
+  n_spokes: 5
+  min_distance_km: 300
+  max_distance_km: 1200
+  spoke_overnight_share: 0.25
+
+fleet:
+  types:
+    - {name: NB, n_tails: 5, n_lines: 4, cruise_kmh: 760, max_range_km: 3000, min_turn_min: 40, avg_sector_h: 1.8}
+    - {name: RJ, n_tails: 4, n_lines: 3, cruise_kmh: 620, max_range_km: 1000, min_turn_min: 30, avg_sector_h: 1.3}
+
+maintenance:
+  a_check: {fh_limit: 600, cycle_limit: 450, duration_min: 480, slots_per_night: 1, cost: 15000}
+  c_check: {day_limit: 730, duration_days: 5, slots: 1, cost: 250000}
+
+planning:
+  n_days: 14
+  window_days: 7
