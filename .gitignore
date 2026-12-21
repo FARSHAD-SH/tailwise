@@ -1,0 +1,51 @@
+# Environments
+.venv/
+venv/
+env/
+.env
+.env.*
+*.env
+
+# Secrets
+secrets/
+*.pem
+*.key
+.streamlit/secrets.toml
+
+# Generated data and outputs (reproducible from configs + seeds)
+data/
+outputs/
+*.parquet
+*.feather
+*.csv
+*.pkl
+*.npz
+
+# Windows / WSL artefacts
+*:Zone.Identifier
+*Zone.Identifier
+Thumbs.db
+desktop.ini
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Solver logs
+*.log
+*.lp
+*.mps
