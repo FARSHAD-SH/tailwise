@@ -1,0 +1,26 @@
+# Same network and fleet as medium, but aircraft start 30-98% through their check
+# intervals: a fleet coming out of a period of deferred maintenance, with due dates
+# clustered in the planning horizon.
+name: medium_tight
+seed: 42
+
+network:
+  n_spokes: 15
+  min_distance_km: 250
+  max_distance_km: 1800
+  spoke_overnight_share: 0.3
+
+fleet:
+  types:
+    - {name: NB-L, n_tails: 12, n_lines: 10, cruise_kmh: 780, max_range_km: 3500, min_turn_min: 45, avg_sector_h: 2.0}
+    - {name: NB-S, n_tails: 14, n_lines: 12, cruise_kmh: 760, max_range_km: 3000, min_turn_min: 40, avg_sector_h: 1.7}
+    - {name: RJ,   n_tails: 10, n_lines: 8,  cruise_kmh: 620, max_range_km: 1200, min_turn_min: 30, avg_sector_h: 1.2}
+  initial_usage_frac: [0.30, 0.98]
+
+maintenance:
+  a_check: {fh_limit: 600, cycle_limit: 450, duration_min: 480, slots_per_night: 1, cost: 15000}
+  c_check: {day_limit: 730, duration_days: 7, slots: 1, cost: 250000}
+
+planning:
+  n_days: 28
+  window_days: 7
