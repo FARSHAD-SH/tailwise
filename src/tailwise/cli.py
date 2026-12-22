@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Sequence
+from pathlib import Path
+
+import pandas as pd
 
 from tailwise.config import load_config
 from tailwise.data.generator import generate
@@ -21,6 +25,66 @@ def _cmd_generate(args: argparse.Namespace) -> None:
     )
 
 
+def _load_scenario(config_path: str):
+    from tailwise.data.schema import Scenario
+
+    cfg = load_config(config_path)
+    path = cfg.data_path()
+    if (path / "flights.parquet").exists():
+        return Scenario.load(cfg, path)
+    return generate(cfg)
+
+
+def _cmd_plan(args: argparse.Namespace) -> None:
+    from tailwise.plan.rolling import run_rolling
+
+    scenario = _load_scenario(args.config)
+    cfg = scenario.config
+    res = run_rolling(
+        scenario, args.planner, n_days=args.days, time_limit_s=args.time_limit, progress=True
+    )
+    out = Path(args.out or cfg.output_path()) / args.planner
+    out.mkdir(parents=True, exist_ok=True)
+    res.plan.assignments.to_parquet(out / "assignments.parquet", index=False)
+    res.plan.checks.to_parquet(out / "checks.parquet", index=False)
+    res.windows.to_parquet(out / "windows.parquet", index=False)
+    kp = res.kpis.as_dict() | {"wall_s": res.wall_s, "n_days": len(res.windows)}
+    (out / "kpis.json").write_text(json.dumps(kp, indent=2, default=float))
+    print(
+        f"feasible={res.kpis.feasible} cancelled={res.kpis.n_cancelled} "
+        f"cost={res.kpis.cost_total:,.0f} wall={res.wall_s:.0f}s -> {out}"
+    )
+
+
+def _cmd_compare(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    rows = []
+    for f in sorted(Path(args.out or cfg.output_path()).glob("*/kpis.json")):
+        rows.append(json.loads(f.read_text()))
+    if not rows:
+        print("no results yet: run `tailwise plan` first")
+        return
+    df = pd.DataFrame(rows).set_index("planner")
+    cols = [
+        "feasible",
+        "n_cancelled",
+        "n_a_checks",
+        "n_c_checks",
+        "a_waste_fh",
+        "tail_days_grounded",
+        "availability",
+        "block_h_per_tail_day",
+        "tail_swaps",
+        "cost_cancel",
+        "cost_maintenance",
+        "cost_swaps",
+        "cost_total",
+        "wall_s",
+    ]
+    with pd.option_context("display.width", 200, "display.float_format", "{:,.3f}".format):
+        print(df[[c for c in cols if c in df]].T)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser."""
     parser = argparse.ArgumentParser(prog="tailwise", description=__doc__)
@@ -29,6 +93,19 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--config", required=True, help="path to a scenario YAML file")
     gen.add_argument("--out", help="output directory (default: <data_dir>/<name>)")
     gen.set_defaults(func=_cmd_generate)
+
+    pl = sub.add_parser("plan", help="run the rolling horizon with one planner")
+    pl.add_argument("--config", required=True)
+    pl.add_argument("--planner", choices=["baseline", "optimised", "robust"], required=True)
+    pl.add_argument("--days", type=int, help="days to plan (default: planning.n_days)")
+    pl.add_argument("--time-limit", type=float, help="MILP seconds per window")
+    pl.add_argument("--out", help="output directory (default: <output_dir>/<name>)")
+    pl.set_defaults(func=_cmd_plan)
+
+    cmp_ = sub.add_parser("compare", help="compare saved planner results")
+    cmp_.add_argument("--config", required=True)
+    cmp_.add_argument("--out", help="output directory (default: <output_dir>/<name>)")
+    cmp_.set_defaults(func=_cmd_compare)
     return parser
 
 
