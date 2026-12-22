@@ -5,13 +5,15 @@ the plan with a simple, fixed recovery policy:
 
 * A flight leaves at ``max(scheduled + primary delay, tail ready)``. Delays
   propagate along a tail's day through its turnaround time.
-* If the tail is grounded at departure time, or the flight would leave more than
-  ``cancel_threshold_min`` late, the flight is not flown by its planned tail:
-    - At the hub, an idle spare of the same type takes over the rest of that tail's
-      day, if one is free and legal. Otherwise the round trip is cancelled and the
-      planned tail stays at the hub.
-    - At a spoke there are no spares, so the flight is cancelled. The tail is then
-      out of position, and later hub departures of its day need a spare.
+* If the tail is grounded at departure time, is out of position, or the flight would
+  leave more than ``cancel_threshold_min`` late, the flight is not flown by its
+  planned tail:
+    - For a hub departure, another tail of the same type that is at the hub, ready,
+      not grounded, legal, and back before its own next flight or check flies the
+      round trip in that gap (a *swap*). If there is none, the round trip is
+      cancelled and the planned tail stays where it is.
+    - A spoke departure cannot be rescued (no spare aircraft at spokes) and is
+      cancelled. The tail is then out of position for its later hub departures.
 * Overnight reset: each day starts with every tail where the plan expects it (we
   assume overnight recovery, e.g. ferry flights, which are not modelled). Tails still
   grounded stay grounded.
@@ -24,6 +26,7 @@ numbers), so differences between variants come from the plans, not from luck.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -117,28 +120,26 @@ class PlanSimulator:
         self.start_fh = {(t, s.day): s.state.fh for t, sn in res.snapshots.items() for s in sn}
         self.start_cyc = {(t, s.day): s.state.cycles for t, sn in res.snapshots.items() for s in sn}
 
-        # Tails busy with maintenance on a day cannot be spares.
-        maint: set[tuple[str, int]] = set()
+        # Maintenance intervals block a tail from covering for others.
+        self.busy: dict[str, list[tuple[int, int]]] = defaultdict(list)
         a_checks = []
         for r in plan.checks.itertuples():
-            first = r.start_min // MIN_PER_DAY
-            last = (r.end_min - 1) // MIN_PER_DAY
-            for d in range(first, last + 1):
-                maint.add((r.tail, d))
+            self.busy[r.tail].append((int(r.start_min), int(r.end_min)))
             if r.check == "A":
                 a_checks.append((r.tail, int(r.start_min), int(r.end_min)))
-        self.spares: dict[int, dict[str, list[str]]] = {}
-        for d in self.days:
-            pool: dict[str, list[str]] = defaultdict(list)
-            for t in self.tails:
-                if (
-                    (t, d) not in self.chains
-                    and (t, d) not in maint
-                    and self.start_loc.get((t, d)) == self.hub
-                    and self.start_ready.get((t, d), 0) <= d * MIN_PER_DAY
-                ):
-                    pool[self.ac_type[t]].append(t)
-            self.spares[d] = dict(pool)
+        # Planned departures per tail (sorted) and planned FH/cycles per tail-day.
+        self.own_deps: dict[str, list[int]] = defaultdict(list)
+        self.day_fh: dict[tuple[str, int], float] = defaultdict(float)
+        self.day_legs: dict[tuple[str, int], int] = defaultdict(int)
+        for r in flown.itertuples():
+            self.own_deps[r.tail].append(int(r.dep_min))
+            self.day_fh[(r.tail, int(r.day))] += r.block_min / 60.0
+            self.day_legs[(r.tail, int(r.day))] += 1
+        for v in self.own_deps.values():
+            v.sort()
+        self.by_type: dict[str, list[str]] = defaultdict(list)
+        for t in self.tails:
+            self.by_type[self.ac_type[t]].append(t)
 
         # A-checks with the slack before the tail's next planned departure.
         deps_by_tail: dict[str, list[int]] = defaultdict(list)
@@ -165,39 +166,52 @@ class PlanSimulator:
         dur = np.rint(rng.lognormal(np.log(sim.aog_median_h * 60), sim.aog_sigma, (n_t, n_d)))
         return delay, aog, at, dur.astype(np.int64)
 
-    def _take_spare(
-        self,
-        f: _Flight,
-        dep: int,
-        day: int,
-        free: dict[str, list[str]],
-        aog_iv: dict[str, list[tuple[int, int]]],
-    ) -> str | None:
-        """Pick a free, legal spare at the hub to take over the rest of ``f``'s chain."""
-        a_cfg = self.cfg.maintenance.a_check
-        chain = self.chains[f.chain][f.pos :]
-        need_fh = sum(x.block for x in chain) / 60.0
-        cands = [
-            s
-            for s in free.get(f.ac_type, [])
-            if not _grounded(aog_iv, s, dep)
-            and self.start_fh[(s, day)] + need_fh <= a_cfg.fh_limit
-            and self.start_cyc[(s, day)] + len(chain) <= a_cfg.cycle_limit
-        ]
-        if not cands:
-            return None
-        best = min(cands, key=lambda s: (self.start_fh[(s, day)], s))
-        free[f.ac_type].remove(best)
-        return best
-
-    def _return_leg(self, f: _Flight) -> int | None:
-        """Flight id of the return leg of hub departure ``f`` in its chain, if any."""
+    def _return_leg(self, f: _Flight) -> _Flight | None:
+        """Return the return leg of hub departure ``f`` in its chain, if any."""
         chain = self.chains[f.chain]
         if f.dep_station == self.hub and f.pos + 1 < len(chain):
             nxt = chain[f.pos + 1]
             if nxt.dep_station == f.arr_station and nxt.arr_station == f.dep_station:
-                return nxt.fid
+                return nxt
         return None
+
+    def _cover(
+        self,
+        out: _Flight,
+        back: _Flight,
+        dep: int,
+        day: int,
+        loc: dict[str, str | None],
+        ready: dict[str, int],
+        aog_iv: dict[str, list[tuple[int, int]]],
+        exclude: str,
+    ) -> str | None:
+        """Find a tail at the hub that can fly round trip ``out``/``back`` in a gap."""
+        a_cfg = self.cfg.maintenance.a_check
+        turn = self.turn[out.ac_type]
+        back_dep_est = max(back.dep, dep + out.block + turn)
+        free_at = back_dep_est + back.block + turn
+        rt_fh = (out.block + back.block) / 60.0
+        best, best_key = None, None
+        for s in self.by_type[out.ac_type]:
+            if s == exclude or loc[s] != self.hub or ready[s] > dep:
+                continue
+            deps = self.own_deps.get(s, [])
+            i = bisect_left(deps, dep)
+            if i < len(deps) and deps[i] < free_at:
+                continue  # its own next flight leaves before it would be back
+            if any(st < free_at and dep < en for st, en in self.busy.get(s, ())):
+                continue
+            if _grounded(aog_iv, s, dep, free_at):
+                continue
+            fh = self.start_fh[(s, day)] + self.day_fh[(s, day)] + rt_fh
+            legs = self.start_cyc[(s, day)] + self.day_legs[(s, day)] + 2
+            if fh > a_cfg.fh_limit or legs > a_cfg.cycle_limit:
+                continue
+            key = (fh, s)
+            if best_key is None or key < best_key:
+                best, best_key = s, key
+        return best
 
     def run(self, run: int) -> dict[str, float]:
         """Simulate one random realisation and return its metrics."""
@@ -217,18 +231,29 @@ class PlanSimulator:
         for tail, start, end, _ in self.a_checks.get(self.days[0] - 1, []):
             missed += _grounded(aog_iv, tail, start, end)
 
+        def fly(t: str, f: _Flight, earliest: int) -> int:
+            nonlocal operated, delay_sum, on_time, swapped
+            dep = max(earliest, ready[t])
+            arr = dep + f.block
+            loc[t] = f.arr_station
+            ready[t] = arr + self.turn[f.ac_type]
+            operated += 1
+            late = arr - f.arr
+            delay_sum += max(late, 0)
+            on_time += late <= sim.otp_threshold_min
+            swapped += t != f.chain[0]
+            return arr
+
         for d in self.days:
             day0 = d * MIN_PER_DAY
             loc = {t: self.start_loc.get((t, d)) for t in self.tails}
             ready = {t: max(self.start_ready.get((t, d), day0), day0) for t in self.tails}
-            op = {key: key[0] for key in self.chains if key[1] == d}
-            dead: set[int] = set()
-            free = {k: list(v) for k, v in self.spares.get(d, {}).items()}
+            done: set[int] = set()
 
             for f in self.by_day.get(d, []):
-                if f.fid in dead:
+                if f.fid in done:
                     continue
-                t = op[f.chain]
+                t = f.chain[0]
                 sched_dep = f.dep + int(delay[f.idx])
                 dep = max(sched_dep, ready[t])
                 blocked = (
@@ -236,25 +261,18 @@ class PlanSimulator:
                     or _grounded(aog_iv, t, dep)
                     or dep - f.dep > sim.cancel_threshold_min
                 )
-                if blocked:
-                    s = None
-                    if f.dep_station == hub:
-                        s = self._take_spare(f, sched_dep, d, free, aog_iv)
-                    if s is None:
-                        back = self._return_leg(f)
-                        if back is not None:
-                            dead.add(back)
-                        continue
-                    op[f.chain] = t = s
-                    dep = max(sched_dep, ready[t])
-                arr = dep + f.block
-                loc[t] = f.arr_station
-                ready[t] = arr + self.turn[f.ac_type]
-                operated += 1
-                late = arr - f.arr
-                delay_sum += max(late, 0)
-                on_time += late <= sim.otp_threshold_min
-                swapped += t != f.chain[0]
+                if not blocked:
+                    fly(t, f, sched_dep)
+                    continue
+                back = self._return_leg(f)
+                if back is None:
+                    continue  # cancelled; nothing to swap in at a spoke
+                done.add(back.fid)
+                s = self._cover(f, back, sched_dep, d, loc, ready, aog_iv, exclude=t)
+                if s is None:
+                    continue  # round trip cancelled
+                arr = fly(s, f, sched_dep)
+                fly(s, back, max(back.dep + int(delay[back.idx]), arr))
 
             for tail, start, end, slack in self.a_checks.get(d, []):
                 if (
