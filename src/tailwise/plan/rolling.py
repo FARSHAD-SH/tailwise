@@ -103,7 +103,8 @@ def run_rolling(
     Args:
         scenario: Scenario data.
         planner: ``"baseline"`` (greedy), ``"optimised"`` (MILP) or ``"robust"`` (MILP
-            with ``planning.robust_turn_buffer_min`` extra minutes on every turn).
+            that keeps ``planning.robust_reserve_per_type`` standby aircraft per type at
+            the hub, as a soft constraint).
         n_days: Days to commit (default ``planning.n_days``).
         window: Window length (default ``planning.window_days``).
         start_day: First day.
@@ -118,7 +119,8 @@ def run_rolling(
     opts = MILPOptions(
         time_limit_s=time_limit_s or cfg.planning.milp_time_limit_s,
         mip_rel_gap=cfg.planning.milp_rel_gap,
-        turn_buffer_min=cfg.planning.robust_turn_buffer_min if planner == "robust" else 0,
+        hub_reserve=cfg.planning.robust_reserve_per_type if planner == "robust" else 0,
+        reserve_shortfall_cost=cfg.planning.robust_shortfall_cost,
     )
     state0 = initial_state(scenario)
     state = dict(state0)

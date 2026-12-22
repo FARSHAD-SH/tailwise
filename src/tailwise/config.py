@@ -126,8 +126,11 @@ class PlanningConfig:
     """Time limit for each MILP window solve."""
     milp_rel_gap: float = 0.005
     """Relative MIP gap at which a window solve stops early."""
-    robust_turn_buffer_min: int = 15
-    """Extra minimum-turn minutes used by the "robust" MILP variant."""
+    robust_reserve_per_type: int = 1
+    """Robust variant: aircraft of each type to keep on the ground at the hub at every
+    hub departure time (a standby that can cover a disrupted round trip)."""
+    robust_shortfall_cost: float = 300.0
+    """Robust variant: penalty per missing standby aircraft per hub departure time."""
 
 
 @dataclass(frozen=True)
@@ -188,6 +191,48 @@ class SimulationConfig:
 
 
 @dataclass(frozen=True)
+class MCDACriterionConfig:
+    """One MCDA criterion with PROMETHEE thresholds in its own units."""
+
+    name: str
+    maximise: bool
+    q: float
+    """Indifference threshold: differences up to this count as no preference."""
+    p: float
+    """Preference threshold: differences of at least this count as full preference."""
+
+
+def _default_criteria() -> list[MCDACriterionConfig]:
+    return [
+        MCDACriterionConfig("cost", False, q=5_000.0, p=150_000.0),
+        MCDACriterionConfig("availability", True, q=0.001, p=0.01),
+        MCDACriterionConfig("stability", True, q=0.001, p=0.01),
+        MCDACriterionConfig("utilisation", True, q=0.02, p=0.2),
+    ]
+
+
+@dataclass(frozen=True)
+class MCDAConfig:
+    """Criteria, thresholds and BWM judgements used to rank plan variants.
+
+    The default judgements are an *illustrative* decision-maker profile (stability
+    first, utilisation last), not elicited from a real airline.
+    """
+
+    criteria: list[MCDACriterionConfig] = field(default_factory=_default_criteria)
+    best: str = "stability"
+    worst: str = "utilisation"
+    best_to_others: dict[str, float] = field(
+        default_factory=lambda: {"cost": 2, "availability": 3, "stability": 1, "utilisation": 6}
+    )
+    others_to_worst: dict[str, float] = field(
+        default_factory=lambda: {"cost": 4, "availability": 2, "stability": 6, "utilisation": 1}
+    )
+    dirichlet_concentration: float = 50.0
+    n_weight_samples: int = 2000
+
+
+@dataclass(frozen=True)
 class PathsConfig:
     """Where generated data and outputs go, relative to the working directory."""
 
@@ -209,6 +254,7 @@ class Config:
     costs: CostConfig = field(default_factory=CostConfig)
     baseline: BaselineConfig = field(default_factory=BaselineConfig)
     simulation: SimulationConfig = field(default_factory=SimulationConfig)
+    mcda: MCDAConfig = field(default_factory=MCDAConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
 
     @property
@@ -237,6 +283,8 @@ def _build(tp: Any, value: Any, where: str) -> Any:
         if unknown:
             raise KeyError(f"{where}: unknown keys {sorted(unknown)}")
         return tp(**{k: _build(hints[k], v, f"{where}.{k}") for k, v in value.items()})
+    if origin is dict:
+        return {k: _build(typing.get_args(tp)[1], v, f"{where}.{k}") for k, v in value.items()}
     if origin is list:
         (inner,) = typing.get_args(tp)
         return [_build(inner, v, f"{where}[{i}]") for i, v in enumerate(value)]

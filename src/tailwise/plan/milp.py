@@ -49,6 +49,7 @@ Objective (minimise):
   + C-checks x C cost - C rate x (calendar days added by C-checks)
   + terminal penalties for tails that end the window near a limit
   + tail swaps against a reference plan x swap cost
+  + (robust variant) missing standby aircraft at the hub x shortfall cost
 
 A check done when the interval is nearly used up costs about nothing. A check done
 early costs the interval it throws away. Leaving a check until after the window saves
@@ -86,6 +87,11 @@ class MILPOptions:
     """Extra minutes added to every minimum turn (the "robust" variant uses this)."""
     pool_healthy: bool = True
     """Pool tails that cannot reach a limit in the window (see module docstring)."""
+    hub_reserve: int = 0
+    """Soft target: aircraft of each type on the ground at the hub at every hub
+    departure time ("robust" variant). 0 switches it off."""
+    reserve_shortfall_cost: float = 300.0
+    """Penalty per missing reserve aircraft per hub departure time."""
 
 
 @dataclass
@@ -360,6 +366,36 @@ def solve_window(
             done = [v for d, v in c_by_tail[ck] if d + c_cfg.duration_days <= r.day]
             m.c_limit.add(m.x[ck, fid] <= sum(done))
 
+    # Robust variant: soft standby target at the hub. The aircraft on the ground at the
+    # hub right after a departure at time tau are the flows on the hub ground (or sink)
+    # arcs covering tau.
+    reserve_terms = []
+    if opt.hub_reserve > 0:
+        m.R = pyo.Set(
+            initialize=sorted(
+                {(r.ac_type, int(r.dep_min)) for r in flights.values() if r.dep_station == hub}
+            ),
+            dimen=2,
+        )
+        m.short = pyo.Var(m.R, bounds=(0, opt.hub_reserve))
+
+        def on_ground(ac_type: str, tau: int) -> list:
+            terms = []
+            for cm in comms.values():
+                if cm.ac_type != ac_type or hub not in cm.nodes:
+                    continue
+                tl = cm.nodes[hub]
+                i = bisect_left(tl, tau + 1) - 1  # last node at or before tau
+                if i < 0:
+                    continue
+                terms.append(m.sink[cm.key, hub] if i == len(tl) - 1 else m.g[cm.key, hub, tl[i]])
+            return terms
+
+        m.reserve = pyo.Constraint(
+            m.R, rule=lambda m, k, tau: m.short[k, tau] + sum(on_ground(k, tau)) >= opt.hub_reserve
+        )
+        reserve_terms = [opt.reserve_shortfall_cost * m.short[k] for k in m.R]
+
     # ---- objective ----------------------------------------------------------------
     a_rate, c_rate = a_rate_per_fh(cfg), c_rate_per_day(cfg)
     last = end_day - 1
@@ -413,7 +449,8 @@ def solve_window(
         + costs.terminal_penalty * sum(m.e_a[t] for t in m.T)
         + c_cfg.cost * sum(m.c[k] for k in m.C)
         + sum(c_terms)
-        + sum(swap_terms),
+        + sum(swap_terms)
+        + sum(reserve_terms),
         sense=pyo.minimize,
     )
     build_s = time.perf_counter() - t_build
