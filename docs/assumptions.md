@@ -4,8 +4,6 @@ Everything in tailwise runs on synthetic data. This page lists each modelling
 assumption and the reason for it. Numbers in brackets are the defaults in
 `configs/medium.yaml`; every one of them can be changed in the config.
 
-Sections for the planner, the simulation and the MCDA layer are added as those
-modules are built.
 
 ## Time and geography
 
@@ -84,6 +82,88 @@ modules are built.
   deferred defects are not modelled.
 - Check costs [A: 15,000, C: 250,000] are stylised, unitless "cost units". They are
   only meaningful relative to the other penalty weights in the objective.
+- **Hangar slots are counted per night.** An A-check on night `n` starts between
+  12:00 on day `n` and 12:00 on day `n+1`. Each night has [1] line-hangar slot, and
+  the heavy hangar has [1] place on every day.
+
+## Costs
+
+- **Cancelled flight:** [20,000] cost units. No passenger re-accommodation or
+  revenue is modelled.
+- **Maintenance is valued by the interval it uses up.** An A-check buys [600] flight
+  hours for [15,000], so each flight hour flown and each hour thrown away by checking
+  early costs 15,000 / 600 = 25. The same goes for C-checks per calendar day
+  (250,000 / 730 ≈ 342). Charging the cash cost of each check would make any plan that
+  pushes checks past the end of the horizon look cheaper. This way, it does not.
+- Early-check waste is measured in flight hours, even when cycles were the limit
+  that triggered the check.
+- **Tail swap:** [1,000] for each flight that moves to a different tail between
+  consecutive re-plans. It stands for the coordination cost of changing a published
+  plan (crew, ground handling, maintenance control).
+
+## Planning
+
+- **Rolling horizon:** plan [7] days, commit every activity that starts on the first
+  day, move on one day, repeat for [28] days. Each window starts from the committed
+  state, replayed through the plan checker.
+- **Rule-based baseline:** see `src/tailwise/plan/baseline.py`. Its A-check trigger is
+  fewer than [25] FH or [16] cycles left. Its C-check trigger is [3] or fewer days
+  left.
+- **Optimiser:** [90 s] time limit and [0.5%] relative gap per window, using HiGHS
+  defaults otherwise. A window that runs out of time keeps the best plan found, and
+  its gap is reported.
+- **Robust variant:** the optimiser plus a soft target of [1] standby aircraft per
+  type on the ground at the hub at every hub departure time, with a penalty of [300]
+  per missing aircraft per departure time.
+
+## Disruption simulation
+
+- **Primary delays:** each flight independently gets a delay with probability [30%].
+  The size is lognormal, with median [20 min] and shape [0.9], which gives a long tail
+  of occasional multi-hour delays. These numbers are illustrative and not fitted to
+  real data.
+- **Delay propagation:** a flight cannot leave before its aircraft has landed and
+  turned around (minimum turn time).
+- **Unplanned groundings (AOG):** each aircraft has a [1%] chance per day of an
+  unplanned defect at a random time in the operating day. It lasts a lognormal time
+  with median [6 h] and shape [0.8], and can run into the next day.
+- **Recovery rule:**
+  - A flight is not flown by its planned aircraft if that aircraft is grounded, out of
+    position, or would leave more than [3 h] late.
+  - For a hub departure, another aircraft of the same type that is at the hub, ready,
+    not grounded, within its maintenance limits, and back before its own next flight
+    or check flies the round trip in that gap. Otherwise the round trip is cancelled.
+  - Spoke departures cannot be rescued.
+- **Overnight reset:** each day starts with every aircraft where the plan expects it.
+  Overnight recovery (ferry flights, maintenance moves) is assumed, but not
+  modelled or costed. Aircraft still grounded stay grounded.
+- **Missed A-check:** the aircraft is grounded during the check, is not back at the
+  hub, or comes back too late to finish before its next planned departure.
+- **Common random numbers:** run `i` uses the same delays and groundings for every
+  plan variant, so the variants are compared under identical conditions.
+- **Metrics:**
+  - *On-time:* arrival within [15 min] of schedule.
+  - *Schedule stability:* the share of all scheduled flights flown by their planned
+    aircraft.
+
+## Multi-criteria ranking
+
+- **Criteria:**
+  - *cost:* planning cost over the horizon, minimise;
+  - *availability:* share of aircraft-days not in maintenance or grounded by limits,
+    maximise;
+  - *schedule stability:* the mean from the Monte Carlo runs, maximise;
+  - *utilisation:* block hours per aircraft per day, maximise.
+- **BWM judgements are illustrative,** not elicited from a real decision maker. The
+  default profile ranks stability first and utilisation last. They are set in
+  `config.mcda` and are easy to change.
+- **PROMETHEE II thresholds** are in natural units, so negligible differences stay
+  negligible: cost q = 5,000 and p = 150,000; availability and stability q = 0.001 and
+  p = 0.01; utilisation q = 0.02 and p = 0.2 block hours.
+- **Sensitivity:**
+  - each weight is swept from 0 to 1, with the others rescaled proportionally;
+  - [2,000] weight vectors are drawn from a Dirichlet distribution centred on the BWM
+    weights (concentration [50]), to see how often each variant takes each rank.
 
 ## What the data does not contain
 
