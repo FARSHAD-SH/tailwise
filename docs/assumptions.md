@@ -109,7 +109,7 @@ assumption and the reason for it. Numbers in brackets are the defaults in
 - **Rule-based baseline:** see `src/tailwise/plan/baseline.py`. Its A-check trigger is
   fewer than [25] FH or [16] cycles left. Its C-check trigger is [3] or fewer days
   left.
-- **Optimiser:** [90 s] time limit and [0.5%] relative gap per window, using HiGHS
+- **Optimiser:** [120 s] time limit and [0.5%] relative gap per window, using HiGHS
   defaults otherwise. A window that runs out of time keeps the best plan found, and
   its gap is reported.
 - **Robust variant:** the optimiser plus a soft target of [1] standby aircraft per
