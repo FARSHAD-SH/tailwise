@@ -85,6 +85,25 @@ def _cmd_compare(args: argparse.Namespace) -> None:
         print(df[[c for c in cols if c in df]].T)
 
 
+def _cmd_evaluate(args: argparse.Namespace) -> None:
+    from tailwise.evaluate import evaluate, save
+
+    scenario = _load_scenario(args.config)
+    directory = Path(args.out or scenario.config.output_path())
+    ev = evaluate(scenario, directory, n_runs=args.runs)
+    out = save(ev, directory)
+    with pd.option_context("display.width", 200, "display.float_format", "{:,.4f}".format):
+        print("Decision table:\n", ev.criteria, "\n")
+        print(
+            "BWM weights:",
+            {k: round(v, 3) for k, v in ev.bwm.weights.items()},
+            f"xi={ev.bwm.xi:.4f} CR={ev.bwm.consistency_ratio:.3f}\n",
+        )
+        print("PROMETHEE II:\n", ev.ranking, "\n")
+        print("Rank acceptability (Dirichlet weights):\n", ev.acceptability)
+    print(f"-> {out}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser."""
     parser = argparse.ArgumentParser(prog="tailwise", description=__doc__)
@@ -106,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_.add_argument("--config", required=True)
     cmp_.add_argument("--out", help="output directory (default: <output_dir>/<name>)")
     cmp_.set_defaults(func=_cmd_compare)
+
+    ev = sub.add_parser("evaluate", help="simulate saved plans and rank them (MCDA)")
+    ev.add_argument("--config", required=True)
+    ev.add_argument("--runs", type=int, help="Monte Carlo runs (default: simulation.n_runs)")
+    ev.add_argument("--out", help="output directory (default: <output_dir>/<name>)")
+    ev.set_defaults(func=_cmd_evaluate)
     return parser
 
 
