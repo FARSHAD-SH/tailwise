@@ -104,6 +104,26 @@ def _cmd_evaluate(args: argparse.Namespace) -> None:
     print(f"-> {out}")
 
 
+def _cmd_figures(args: argparse.Namespace) -> None:
+    import json as _json
+
+    from tailwise.viz import mc_distributions, weight_sensitivity
+
+    cfg = load_config(args.config)
+    ev_dir = Path(args.out or cfg.output_path()) / "evaluation"
+    runs = pd.read_parquet(ev_dir / "mc_runs.parquet")
+    oat = pd.read_parquet(ev_dir / "one_at_a_time.parquet")
+    weights = _json.loads((ev_dir / "bwm.json").read_text())["weights"]
+    dest = Path(args.dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for fname, fig in (
+        (f"{cfg.name}_simulation.png", mc_distributions(runs, ["cancelled", "otp", "stability"])),
+        (f"{cfg.name}_sensitivity.png", weight_sensitivity(oat, weights)),
+    ):
+        fig.savefig(dest / fname, dpi=130, bbox_inches="tight", facecolor="white")
+        print(f"-> {dest / fname}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser."""
     parser = argparse.ArgumentParser(prog="tailwise", description=__doc__)
@@ -131,6 +151,12 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--runs", type=int, help="Monte Carlo runs (default: simulation.n_runs)")
     ev.add_argument("--out", help="output directory (default: <output_dir>/<name>)")
     ev.set_defaults(func=_cmd_evaluate)
+
+    fg = sub.add_parser("figures", help="export README figures from saved evaluation results")
+    fg.add_argument("--config", required=True)
+    fg.add_argument("--dest", default="docs/figures", help="where to write PNG files")
+    fg.add_argument("--out", help="output directory (default: <output_dir>/<name>)")
+    fg.set_defaults(func=_cmd_figures)
     return parser
 
 

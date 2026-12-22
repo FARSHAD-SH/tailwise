@@ -17,7 +17,7 @@ VARIANT_COLORS = {"baseline": "#257de0", "optimised": "#f47230", "robust": "#00b
 TEXT, TEXT_2, GRID = "#191919", "#666666", "#e6e6e6"
 
 METRIC_LABELS = {
-    "cancelled": "Cancelled flights per 28 days",
+    "cancelled": "Cancelled flights over the horizon",
     "otp": "On-time performance (arrival ≤ 15 min late)",
     "stability": "Schedule stability (share flown by planned tail)",
     "swapped_flights": "Flights flown by a swapped-in tail",
