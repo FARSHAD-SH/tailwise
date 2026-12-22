@@ -122,6 +122,12 @@ class PlanningConfig:
     """Days simulated by the rolling horizon."""
     window_days: int = 7
     """Days covered by each optimisation window."""
+    milp_time_limit_s: float = 90.0
+    """Time limit for each MILP window solve."""
+    milp_rel_gap: float = 0.005
+    """Relative MIP gap at which a window solve stops early."""
+    robust_turn_buffer_min: int = 15
+    """Extra minimum-turn minutes used by the "robust" MILP variant."""
 
 
 @dataclass(frozen=True)
