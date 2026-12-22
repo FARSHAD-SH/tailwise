@@ -166,6 +166,28 @@ class BaselineConfig:
 
 
 @dataclass(frozen=True)
+class SimulationConfig:
+    """Monte Carlo disruption model (see docs/assumptions.md)."""
+
+    n_runs: int = 300
+    seed: int = 2026
+    delay_prob: float = 0.30
+    """Chance that a flight gets a primary (non-propagated) departure delay."""
+    delay_median_min: float = 20.0
+    """Median of the lognormal primary delay, given that there is one."""
+    delay_sigma: float = 0.9
+    """Lognormal shape of primary delays (larger = heavier tail)."""
+    aog_prob_per_tail_day: float = 0.01
+    """Chance that an aircraft is grounded by an unplanned defect on a given day."""
+    aog_median_h: float = 6.0
+    aog_sigma: float = 0.8
+    cancel_threshold_min: int = 180
+    """A flight that would leave later than this is not flown by its tail."""
+    otp_threshold_min: int = 15
+    """A flight arriving within this many minutes of schedule counts as on time."""
+
+
+@dataclass(frozen=True)
 class PathsConfig:
     """Where generated data and outputs go, relative to the working directory."""
 
@@ -186,6 +208,7 @@ class Config:
     planning: PlanningConfig = field(default_factory=PlanningConfig)
     costs: CostConfig = field(default_factory=CostConfig)
     baseline: BaselineConfig = field(default_factory=BaselineConfig)
+    simulation: SimulationConfig = field(default_factory=SimulationConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
 
     @property
