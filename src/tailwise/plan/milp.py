@@ -2,47 +2,62 @@
 
 Formulation (full write-up in ``docs/formulation.md``)
 ------------------------------------------------------
-Each tail gets its own **time-space network**. Its nodes are the moments the tail
-could be somewhere: departures of its type at a station, and arrivals plus minimum
-turn at a station. Arc types:
+Aircraft are split into two groups for each window:
 
-* *flight arcs* ``y[t,f]`` (binary): departure node to arrival-plus-turn node;
-* *ground arcs* (continuous, 0..1): waiting at a station between consecutive nodes;
-* *A-check arcs* ``a[t,k]`` (binary): from a hub node in a night's start range to
-  the first hub node at least ``duration`` later;
-* *C-check arcs* ``c[t,d]`` (binary): hub 00:00 on day d to hub 00:00 on day d+D;
-* source and sink arcs.
+* **Critical tails** could reach an A-check or C-check limit (or a terminal buffer)
+  within the window, under a worst-case bound on how much a tail can fly in a day. Each
+  one gets its own time-space network, maintenance arcs and clocks.
+* **Healthy tails** cannot reach any limit within the window, whatever they fly. They
+  are interchangeable, so the healthy tails of one type share a single **pooled**
+  network with one unit of supply at each tail's starting position. After solving,
+  the pooled flow is split back into individual routes.
 
-One unit of flow per tail goes from its current position to the end of the window.
-Flow conservation enforces continuity of location, no overlaps and minimum
-turnaround. Flight coverage links the tails: ``sum_t y[t,f] + u[f] = 1``.
+Pooling is exact for coverage, location, turnarounds, capacity and airworthiness. The
+one thing it loses is the identity of healthy tails inside the model, so swaps among
+them are kept low when the flow is split back into routes, not optimised directly.
 
-Airworthiness is tracked per tail per day. ``h[t,n]`` is the flight hours since the
-last A-check at the end of day n:
+Each network's nodes are the times a tail could be somewhere: departures of its type
+at a station, and arrivals plus minimum turn. Arcs:
+
+* *flight arcs* ``x[c,f]`` (binary) for commodity c (a critical tail or a pool);
+* *ground arcs* (continuous): waiting between consecutive nodes at a station;
+* *A-check arcs* (binary, critical tails): from a hub node in a night's start range
+  (12:00 to 00:00, plus 00:00 on the window's first day) to the first hub node at least
+  ``duration`` later;
+* *C-check arcs* (binary, critical tails): hub 00:00 on day d to hub 00:00 on day d+D;
+* sink arcs at the last node of every station.
+
+Coverage: ``sum_c x[c,f] + u[f] = 1``. Flow conservation enforces location continuity,
+no overlaps and minimum turnaround.
+
+Airworthiness (critical tails) is tracked per day. ``h[t,n]`` is the flight hours
+since the last A-check at the end of day n:
 
     h[t,n] >= h[t,n-1] + FH[t,n] - L * A[t,n-1],   h[t,n] >= FH[t,n],   h[t,n] <= L
 
-``A[t,n-1]`` is an A-check on night n-1 (start between 12:00 on day n-1 and 00:00 on
-day n). Cycles work the same way. All flights on day n+1 leave after 06:00, so they come
-after any check on night n. Day-n flights flown after an evening check are still
-counted before the reset, which is conservative (never unsafe). C-checks: a tail may fly
-on a day with an expired C-check only after a C-check has finished.
+``A[t,n-1]`` is an A-check on night n-1. All flights on day n leave after 06:00, so
+they come after any check on night n-1. Day-n flights flown after an evening check are
+still counted before the reset, which is conservative (never unsafe). Cycles work the
+same way. C-checks: a tail may fly on a day past its C-check expiry only after a
+C-check has finished.
 
 Objective (minimise):
     cancellations x cancel cost
-  + A-checks x A cost + A rate x sum_t (h[t,end] - h[t,start])
+  + A-checks x A cost + A rate x (FH clock at end - FH clock at start)   [critical]
+  + A rate x FH flown                                                    [pools]
                                        (= A rate x (FH flown + FH wasted by early checks))
   + C-checks x C cost - C rate x (calendar days added by C-checks)
   + terminal penalties for tails that end the window near a limit
   + tail swaps against a reference plan x swap cost
 
-With the interval valuation, a check done when the interval is nearly used up costs
-about nothing. A check done early costs the interval it throws away. Leaving a check
-until after the window saves nothing.
+A check done when the interval is nearly used up costs about nothing. A check done
+early costs the interval it throws away. Leaving a check until after the window saves
+nothing.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from bisect import bisect_left
 from collections import defaultdict
@@ -69,19 +84,51 @@ class MILPOptions:
     """HiGHS ``mip_heuristic_effort`` (its default is 0.05)."""
     turn_buffer_min: int = 0
     """Extra minutes added to every minimum turn (the "robust" variant uses this)."""
+    pool_healthy: bool = True
+    """Pool tails that cannot reach a limit in the window (see module docstring)."""
 
 
 @dataclass
-class _Net:
-    """Time-space network of one tail."""
+class _Commodity:
+    """A critical tail, or the pool of healthy tails of one type."""
 
+    key: str
+    ac_type: str
+    critical: bool
+    tails: list[str]
+    supply: dict[tuple[str, int], int] = field(default_factory=dict)
     nodes: dict[str, list[int]] = field(default_factory=dict)
-    """Sorted node times per station."""
-    source: tuple[str, int] = ("", 0)
 
 
-def _node(st: str, tm: int) -> tuple[str, int]:
-    return (st, tm)
+def _daily_bounds(scenario: Scenario, turn: dict[str, int]) -> dict[str, tuple[float, int]]:
+    """Worst-case (block hours, cycles) one tail of each type can fly in a day."""
+    sch = scenario.config.schedule
+    span = sch.day_end_min - sch.day_start_min
+    out = {}
+    for ac, g in scenario.flights.groupby("ac_type"):
+        shortest = int(g["block_min"].min())
+        max_legs = math.floor((span + turn[ac]) / (shortest + turn[ac]))
+        out[ac] = (span / 60.0, max_legs)
+    return out
+
+
+def critical_tails(scenario: Scenario, state0: FleetState, start_day: int, n_days: int) -> set[str]:
+    """Tails that could reach a maintenance limit or terminal buffer in the window."""
+    cfg = scenario.config
+    a, c, costs = cfg.maintenance.a_check, cfg.maintenance.c_check, cfg.costs
+    base_turn = {t.name: t.min_turn_min for t in cfg.fleet.types}
+    bounds = _daily_bounds(scenario, base_turn)
+    end_day = start_day + n_days
+    out = set()
+    for tail, st in state0.items():
+        fh_day, legs_day = bounds.get(st.ac_type, (24.0, 99))
+        if (
+            st.fh + n_days * fh_day + costs.terminal_a_buffer_fh > a.fh_limit
+            or st.cycles + n_days * legs_day > a.cycle_limit
+            or st.c_reset_day + c.day_limit < end_day + costs.terminal_c_buffer_days
+        ):
+            out.add(tail)
+    return out
 
 
 def solve_window(
@@ -101,11 +148,10 @@ def solve_window(
         state0: Fleet state at 00:00 on ``start_day`` (ready times may lie later).
         start_day: First day of the window.
         n_days: Window length in days.
-        reference: Previous plan; flights it assigned are penalised if moved.
+        reference: Previous plan. Flights it assigned are penalised if moved.
         options: Solver options.
         warm_start: A feasible plan (e.g. the greedy one) handed to HiGHS as a MIP
-            start. Its discrete choices are set; HiGHS completes the rest. Parts that
-            do not fit the model are dropped.
+            start. Parts that do not fit the model are dropped.
         a_used_prev_night: Line-hangar slots of night ``start_day - 1`` already taken by
             committed checks. Checks may still start at 00:00 on ``start_day`` in the
             slots that are left.
@@ -130,30 +176,38 @@ def solve_window(
     for fid, r in flights.items():
         by_type[r.ac_type].append(fid)
 
-    # ---- per-tail networks --------------------------------------------------------
-    nets: dict[str, _Net] = {}
-    y_keys: list[tuple[str, int]] = []
+    # ---- commodities --------------------------------------------------------------
+    crit = critical_tails(scenario, state0, start_day, n_days) if opt.pool_healthy else set(state0)
+    comms: dict[str, _Commodity] = {}
     for tail, st in state0.items():
-        t0 = max(st.ready_min, w0)
+        key = tail if tail in crit else f"POOL:{st.ac_type}"
+        if key not in comms:
+            comms[key] = _Commodity(key, st.ac_type, tail in crit, [])
+        cm = comms[key]
+        cm.tails.append(tail)
+        src = (st.location, max(st.ready_min, w0))
+        cm.supply[src] = cm.supply.get(src, 0) + 1
+
+    x_keys: list[tuple[str, int]] = []
+    for cm in comms.values():
+        t0 = min(tm for _, tm in cm.supply)
         times: dict[str, set[int]] = defaultdict(set)
-        times[st.location].add(t0)
-        for fid in by_type[st.ac_type]:
+        for s, tm in cm.supply:
+            times[s].add(tm)
+        for fid in by_type[cm.ac_type]:
             r = flights[fid]
             if r.dep_min < t0:
                 continue
             times[r.dep_station].add(int(r.dep_min))
-            times[r.arr_station].add(int(r.arr_min) + turn[st.ac_type])
-            y_keys.append((tail, fid))
-        for d in range(start_day, end_day + 1):
-            if d * MIN_PER_DAY >= t0:
-                times[hub].add(d * MIN_PER_DAY)
-        net = _Net({s: sorted(v) for s, v in times.items()}, (st.location, t0))
-        nets[tail] = net
+            times[r.arr_station].add(int(r.arr_min) + turn[cm.ac_type])
+            x_keys.append((cm.key, fid))
+        if cm.critical:
+            for d in range(start_day, end_day + 1):
+                if d * MIN_PER_DAY >= t0:
+                    times[hub].add(d * MIN_PER_DAY)
+        cm.nodes = {s: sorted(v) for s, v in times.items()}
 
-    # Flights a tail cannot reach (departure station never visited before departure)
-    # still get a variable; flow conservation forces it to 0. Fine for model size.
-
-    # ---- maintenance arcs ---------------------------------------------------------
+    # ---- maintenance arcs (critical tails only) -----------------------------------
     def a_cap_of(night: int) -> int:
         used = a_used_prev_night if night == start_day - 1 else 0
         return scenario.a_slots(night) - used
@@ -161,8 +215,10 @@ def solve_window(
     a_keys: list[tuple[str, int, int]] = []  # (tail, night, start_min)
     a_end: dict[tuple[str, int, int], int | None] = {}
     c_keys: list[tuple[str, int]] = []
-    for tail, net in nets.items():
-        hub_times = net.nodes.get(hub, [])
+    for cm in comms.values():
+        if not cm.critical:
+            continue
+        hub_times = cm.nodes.get(hub, [])
         for tm in hub_times:
             night = (tm - NIGHT_OFFSET_MIN) // MIN_PER_DAY
             in_range = tm <= (night + 1) * MIN_PER_DAY  # noon .. midnight
@@ -172,97 +228,74 @@ def solve_window(
             if a_cap_of(night) <= 0:
                 continue
             j = bisect_left(hub_times, tm + a_cfg.duration_min)
-            key = (tail, night, tm)
+            key = (cm.key, night, tm)
             a_keys.append(key)
             a_end[key] = hub_times[j] if j < len(hub_times) else None
         for d in range(start_day, end_day):
             if d * MIN_PER_DAY in hub_times and scenario.c_slots(d) > 0:
-                c_keys.append((tail, d))
+                c_keys.append((cm.key, d))
 
     # ---- model --------------------------------------------------------------------
     m = pyo.ConcreteModel("tailwise")
-    m.Y = pyo.Set(initialize=y_keys, dimen=2)
+    m.X = pyo.Set(initialize=x_keys, dimen=2)
     m.F = pyo.Set(initialize=list(flights))
     m.A = pyo.Set(initialize=a_keys, dimen=3)
     m.C = pyo.Set(initialize=c_keys, dimen=2)
-    m.y = pyo.Var(m.Y, domain=pyo.Binary)
+    m.x = pyo.Var(m.X, domain=pyo.Binary)
     m.u = pyo.Var(m.F, domain=pyo.Binary)
     m.a = pyo.Var(m.A, domain=pyo.Binary)
     m.c = pyo.Var(m.C, domain=pyo.Binary)
 
-    g_keys, sink_keys = [], []
-    for tail, net in nets.items():
-        for s, tl in net.nodes.items():
-            g_keys += [(tail, s, tl[i]) for i in range(len(tl) - 1)]
-            sink_keys.append((tail, s))
-    m.G = pyo.Set(initialize=g_keys, dimen=3)  # ground arc leaving node (tail, s, time)
+    g_keys, sink_keys, node_keys = [], [], []
+    for cm in comms.values():
+        for s, tl in cm.nodes.items():
+            g_keys += [(cm.key, s, tl[i]) for i in range(len(tl) - 1)]
+            sink_keys.append((cm.key, s))
+            node_keys += [(cm.key, s, tm) for tm in tl]
+    m.G = pyo.Set(initialize=g_keys, dimen=3)
     m.S = pyo.Set(initialize=sink_keys, dimen=2)
-    m.g = pyo.Var(m.G, bounds=(0, 1))
-    m.sink = pyo.Var(m.S, bounds=(0, 1))
+    m.N = pyo.Set(initialize=node_keys, dimen=3)
+    m.g = pyo.Var(m.G, domain=pyo.NonNegativeReals)
+    m.sink = pyo.Var(m.S, domain=pyo.NonNegativeReals)
 
-    # Flow conservation: in == out at every node.
     inflow: dict[tuple, list] = defaultdict(list)
     outflow: dict[tuple, list] = defaultdict(list)
-    for tail, fid in y_keys:
+    for ck, fid in x_keys:
         r = flights[fid]
-        outflow[(tail, r.dep_station, int(r.dep_min))].append(m.y[tail, fid])
-        inflow[(tail, r.arr_station, int(r.arr_min) + turn[state0[tail].ac_type])].append(
-            m.y[tail, fid]
-        )
-    for tail, s, tm in g_keys:
-        tl = nets[tail].nodes[s]
+        outflow[(ck, r.dep_station, int(r.dep_min))].append(m.x[ck, fid])
+        inflow[(ck, r.arr_station, int(r.arr_min) + turn[comms[ck].ac_type])].append(m.x[ck, fid])
+    for ck, s, tm in g_keys:
+        tl = comms[ck].nodes[s]
         nxt = tl[bisect_left(tl, tm) + 1]
-        outflow[(tail, s, tm)].append(m.g[tail, s, tm])
-        inflow[(tail, s, nxt)].append(m.g[tail, s, tm])
-    for tail, s in sink_keys:
-        outflow[(tail, s, nets[tail].nodes[s][-1])].append(m.sink[tail, s])
+        outflow[(ck, s, tm)].append(m.g[ck, s, tm])
+        inflow[(ck, s, nxt)].append(m.g[ck, s, tm])
+    for ck, s in sink_keys:
+        outflow[(ck, s, comms[ck].nodes[s][-1])].append(m.sink[ck, s])
     for key in a_keys:
-        tail, _, tm = key
-        outflow[(tail, hub, tm)].append(m.a[key])
+        ck, _, tm = key
+        outflow[(ck, hub, tm)].append(m.a[key])
         if a_end[key] is not None:
-            inflow[(tail, hub, a_end[key])].append(m.a[key])
-    c_out_of_window: dict[str, list] = defaultdict(list)
-    for tail, d in c_keys:
-        outflow[(tail, hub, d * MIN_PER_DAY)].append(m.c[tail, d])
+            inflow[(ck, hub, a_end[key])].append(m.a[key])
+    for ck, d in c_keys:
+        outflow[(ck, hub, d * MIN_PER_DAY)].append(m.c[ck, d])
         back = (d + c_cfg.duration_days) * MIN_PER_DAY
         if back <= w1:
-            inflow[(tail, hub, back)].append(m.c[tail, d])
-        else:
-            c_out_of_window[tail].append(m.c[tail, d])
-    # A-check arcs that run past the window end and C-checks returning after it leave
-    # the network directly, like a sink arc.
-    a_out_of_window: dict[str, list] = defaultdict(list)
-    for key in a_keys:
-        if a_end[key] is None:
-            a_out_of_window[key[0]].append(m.a[key])
+            inflow[(ck, hub, back)].append(m.c[ck, d])
+    # A- and C-check arcs that end after the window leave the network like a sink arc.
 
-    node_keys = []
-    for tail, net in nets.items():
-        for s, tl in net.nodes.items():
-            node_keys += [(tail, s, tm) for tm in tl]
-    m.N = pyo.Set(initialize=node_keys, dimen=3)
-
-    def flow_rule(m, tail, s, tm):
-        supply = 1 if (s, tm) == nets[tail].source else 0
-        ins, outs = inflow.get((tail, s, tm), []), outflow.get((tail, s, tm), [])
+    def flow_rule(m, ck, s, tm):
+        supply = comms[ck].supply.get((s, tm), 0)
+        ins, outs = inflow.get((ck, s, tm), []), outflow.get((ck, s, tm), [])
         if not ins and not outs and supply == 0:
             return pyo.Constraint.Skip
         return supply + sum(ins) == sum(outs)
 
     m.flow = pyo.Constraint(m.N, rule=flow_rule)
 
-    def leave_rule(m, tail):
-        sinks = [m.sink[tail, s] for s in nets[tail].nodes]
-        return sum(sinks) + sum(a_out_of_window[tail]) + sum(c_out_of_window[tail]) == 1
-
-    m.T = pyo.Set(initialize=list(state0))
-    m.leave = pyo.Constraint(m.T, rule=leave_rule)
-
-    # Coverage.
-    y_by_flight: dict[int, list] = defaultdict(list)
-    for tail, fid in y_keys:
-        y_by_flight[fid].append(m.y[tail, fid])
-    m.cover = pyo.Constraint(m.F, rule=lambda m, f: sum(y_by_flight[f]) + m.u[f] == 1)
+    x_by_flight: dict[int, list] = defaultdict(list)
+    for ck, fid in x_keys:
+        x_by_flight[fid].append(m.x[ck, fid])
+    m.cover = pyo.Constraint(m.F, rule=lambda m, f: sum(x_by_flight[f]) + m.u[f] == 1)
 
     # Hangar capacity.
     a_by_night: dict[int, list] = defaultdict(list)
@@ -272,65 +305,64 @@ def solve_window(
         a_by_tail_night[(key[0], key[1])].append(m.a[key])
     m.a_cap = pyo.Constraint(list(a_by_night), rule=lambda m, n: sum(a_by_night[n]) <= a_cap_of(n))
     c_load: dict[int, list] = defaultdict(list)
-    for tail, d in c_keys:
-        for dd in range(d, d + c_cfg.duration_days):
-            if dd < end_day:
-                c_load[dd].append(m.c[tail, d])
-    busy_c = defaultdict(int)  # C-checks already running at window start
+    for ck, d in c_keys:
+        for dd in range(d, min(d + c_cfg.duration_days, end_day)):
+            c_load[dd].append(m.c[ck, d])
+    busy_c: dict[int, int] = defaultdict(int)  # C-checks already running at window start
     for st in state0.values():
         if st.ready_min > w0 and st.c_reset_day * MIN_PER_DAY == st.ready_min:
             for dd in range(start_day, st.c_reset_day):
                 busy_c[dd] += 1
     m.c_cap = pyo.Constraint(
-        list(c_load),
-        rule=lambda m, d: sum(c_load[d]) + busy_c[d] <= scenario.c_slots(d),
+        list(c_load), rule=lambda m, d: sum(c_load[d]) + busy_c[d] <= scenario.c_slots(d)
     )
 
-    # Airworthiness: A-check clocks per tail per day.
+    # Airworthiness clocks (critical tails).
+    crit_keys = [ck for ck, cm in comms.items() if cm.critical]
     days = list(range(start_day, end_day))
+    m.T = pyo.Set(initialize=crit_keys)
     m.D = pyo.Set(initialize=days)
     m.h = pyo.Var(m.T, m.D, bounds=(0, a_cfg.fh_limit))
     m.k = pyo.Var(m.T, m.D, bounds=(0, a_cfg.cycle_limit))
     fh_day: dict[tuple[str, int], list] = defaultdict(list)
     cyc_day: dict[tuple[str, int], list] = defaultdict(list)
-    for tail, fid in y_keys:
-        r = flights[fid]
-        fh_day[(tail, int(r.day))].append(r.block_min / 60.0 * m.y[tail, fid])
-        cyc_day[(tail, int(r.day))].append(m.y[tail, fid])
+    for ck, fid in x_keys:
+        if comms[ck].critical:
+            r = flights[fid]
+            fh_day[(ck, int(r.day))].append(r.block_min / 60.0 * m.x[ck, fid])
+            cyc_day[(ck, int(r.day))].append(m.x[ck, fid])
 
     def a_on(tail, night):
         return sum(a_by_tail_night.get((tail, night), []))
 
-    def h_rule(m, tail, n):
-        prev = state0[tail].fh if n == start_day else m.h[tail, n - 1]
-        reset = a_on(tail, n - 1)
-        return m.h[tail, n] >= prev + sum(fh_day[(tail, n)]) - a_cfg.fh_limit * reset
+    def h_rule(m, t, n):
+        prev = state0[t].fh if n == start_day else m.h[t, n - 1]
+        return m.h[t, n] >= prev + sum(fh_day[(t, n)]) - a_cfg.fh_limit * a_on(t, n - 1)
 
-    def k_rule(m, tail, n):
-        prev = state0[tail].cycles if n == start_day else m.k[tail, n - 1]
-        reset = a_on(tail, n - 1)
-        return m.k[tail, n] >= prev + sum(cyc_day[(tail, n)]) - a_cfg.cycle_limit * reset
+    def k_rule(m, t, n):
+        prev = state0[t].cycles if n == start_day else m.k[t, n - 1]
+        return m.k[t, n] >= prev + sum(cyc_day[(t, n)]) - a_cfg.cycle_limit * a_on(t, n - 1)
 
     m.h_acc = pyo.Constraint(m.T, m.D, rule=h_rule)
     m.k_acc = pyo.Constraint(m.T, m.D, rule=k_rule)
     m.h_day = pyo.Constraint(m.T, m.D, rule=lambda m, t, n: m.h[t, n] >= sum(fh_day[(t, n)]))
     m.k_day = pyo.Constraint(m.T, m.D, rule=lambda m, t, n: m.k[t, n] >= sum(cyc_day[(t, n)]))
 
-    # Airworthiness: C-check calendar limit.
     c_by_tail: dict[str, list[tuple[int, object]]] = defaultdict(list)
-    for tail, d in c_keys:
-        c_by_tail[tail].append((d, m.c[tail, d]))
+    for ck, d in c_keys:
+        c_by_tail[ck].append((d, m.c[ck, d]))
     m.c_limit = pyo.ConstraintList()
-    for tail, fid in y_keys:
+    for ck, fid in x_keys:
+        if not comms[ck].critical:
+            continue
         r = flights[fid]
-        if state0[tail].days_since_c(int(r.day)) >= c_cfg.day_limit:
-            done = [v for d, v in c_by_tail[tail] if d + c_cfg.duration_days <= r.day]
-            m.c_limit.add(m.y[tail, fid] <= sum(done))
+        if state0[ck].days_since_c(int(r.day)) >= c_cfg.day_limit:
+            done = [v for d, v in c_by_tail[ck] if d + c_cfg.duration_days <= r.day]
+            m.c_limit.add(m.x[ck, fid] <= sum(done))
 
     # ---- objective ----------------------------------------------------------------
     a_rate, c_rate = a_rate_per_fh(cfg), c_rate_per_day(cfg)
     last = end_day - 1
-    # FH clock after the window: an A-check on the last night resets it.
     m.h_end = pyo.Var(m.T, bounds=(0, a_cfg.fh_limit))
     m.h_end_acc = pyo.Constraint(
         m.T, rule=lambda m, t: m.h_end[t] >= m.h[t, last] - a_cfg.fh_limit * a_on(t, last)
@@ -345,30 +377,39 @@ def solve_window(
         ),
     )
     c_terms = []
-    for tail, st in state0.items():
-        expiry = st.c_reset_day + c_cfg.day_limit  # first day it may not fly
-        # Calendar interval a C-check on day d adds, valued at the C rate. Calendar
-        # time passing is the same for every plan, so only this gain enters.
+    for ck in crit_keys:
+        expiry = state0[ck].c_reset_day + c_cfg.day_limit  # first day it may not fly
+        # Calendar interval a C-check on day d adds, valued at the C rate (capped at one
+        # full interval). Calendar time passing is the same for every plan.
         gain = [
             min(d + c_cfg.duration_days + c_cfg.day_limit - expiry, c_cfg.day_limit) * v
-            for d, v in c_by_tail[tail]
+            for d, v in c_by_tail[ck]
         ]
         c_terms.append(-c_rate * sum(gain))
         if expiry < end_day + costs.terminal_c_buffer_days:
-            c_terms.append(costs.terminal_penalty * (1 - sum(v for _, v in c_by_tail[tail])))
+            c_terms.append(costs.terminal_penalty * (1 - sum(v for _, v in c_by_tail[ck])))
 
+    pool_fh = [
+        a_rate * flights[fid].block_min / 60.0 * m.x[ck, fid]
+        for ck, fid in x_keys
+        if not comms[ck].critical
+    ]
+
+    owner = {t: ck for ck, cm in comms.items() for t in cm.tails}
     swap_terms = []
     if reference is not None:
         ref = reference.assignments
-        ref = ref[ref["flight_id"].isin(flights)]
+        ref = ref[ref["flight_id"].isin(flights) & ref["tail"].isin(owner)]
         for fid, tail in zip(ref["flight_id"], ref["tail"], strict=True):
-            if (tail, int(fid)) in m.Y:
-                swap_terms.append(costs.tail_swap * (1 - m.y[tail, int(fid)] - m.u[int(fid)]))
+            ck = owner[tail]
+            if (ck, int(fid)) in m.X:
+                swap_terms.append(costs.tail_swap * (1 - m.x[ck, int(fid)] - m.u[int(fid)]))
 
     m.obj = pyo.Objective(
         expr=costs.cancel_flight * sum(m.u[f] for f in m.F)
         + a_cfg.cost * sum(m.a[k] for k in m.A)
         + a_rate * sum(m.h_end[t] - state0[t].fh for t in m.T)
+        + sum(pool_fh)
         + costs.terminal_penalty * sum(m.e_a[t] for t in m.T)
         + c_cfg.cost * sum(m.c[k] for k in m.C)
         + sum(c_terms)
@@ -388,21 +429,37 @@ def solve_window(
         highs_options["threads"] = opt.threads
     solver.highs_options = highs_options
     if warm_start is not None:
-        _set_warm_start(m, warm_start, flights)
+        _set_warm_start(m, warm_start, flights, owner)
         solver.config.warmstart = True
     t_solve = time.perf_counter()
     res = solver.solve(m)
     solve_s = time.perf_counter() - t_solve
     status = str(res.termination_condition)
-    has_solution = res.best_feasible_objective is not None
-    if not has_solution:
+    if res.best_feasible_objective is None:
         raise RuntimeError(f"MILP found no feasible solution (status {status})")
     res.solution_loader.load_vars()
     best, bound = res.best_feasible_objective, res.best_objective_bound
     gap = abs(best - bound) / max(abs(best), 1e-9) if bound is not None else float("nan")
 
     # ---- extract ------------------------------------------------------------------
-    assignments = {fid: tail for tail, fid in y_keys if pyo.value(m.y[tail, fid]) > 0.5}
+    assignments: dict[int, str] = {}
+    pooled: dict[str, list[int]] = defaultdict(list)
+    for ck, fid in x_keys:
+        if pyo.value(m.x[ck, fid]) > 0.5:
+            if comms[ck].critical:
+                assignments[fid] = ck
+            else:
+                pooled[ck].append(fid)
+    ref_tail = {}
+    if reference is not None:
+        ref_tail = dict(
+            zip(reference.assignments["flight_id"], reference.assignments["tail"], strict=True)
+        )
+    for ck, fids in pooled.items():
+        assignments.update(
+            _split_pool(comms[ck], fids, flights, state0, turn[comms[ck].ac_type], ref_tail, w0)
+        )
+
     checks = []
     for key in a_keys:
         if pyo.value(m.a[key]) > 0.5:
@@ -436,21 +493,58 @@ def solve_window(
         "build_s": build_s,
         "solve_s": solve_s,
         "n_vars": m.nvariables(),
-        "n_binaries": len(y_keys) + len(flights) + len(a_keys) + len(c_keys),
+        "n_binaries": len(x_keys) + len(flights) + len(a_keys) + len(c_keys),
         "n_constraints": m.nconstraints(),
+        "n_critical": len(crit_keys),
     }
     return Plan.from_records(start_day, end_day, assignments, checks, planner="milp", info=info)
 
 
-def _set_warm_start(m: pyo.ConcreteModel, plan: Plan, flights: dict[int, object]) -> None:
+def _split_pool(
+    cm: _Commodity,
+    fids: list[int],
+    flights: dict[int, object],
+    state0: FleetState,
+    turn: int,
+    ref_tail: dict[int, str],
+    w0: int,
+) -> dict[int, str]:
+    """Split a pool's flights into routes for its individual tails.
+
+    Flights are taken in departure order. Each goes to a pooled tail that is at the
+    departure station and ready. Flow conservation guarantees there always is one.
+    The tail that flew the flight in the reference plan is preferred, then the tail
+    ready longest. Healthy tails cannot reach a limit in the window, so any split is
+    legal.
+    """
+    where = {t: state0[t].location for t in cm.tails}
+    ready = {t: max(state0[t].ready_min, w0) for t in cm.tails}
+    out: dict[int, str] = {}
+    for fid in sorted(fids, key=lambda f: (flights[f].dep_min, f)):
+        r = flights[fid]
+        cands = [t for t in cm.tails if where[t] == r.dep_station and ready[t] <= r.dep_min]
+        if not cands:  # pragma: no cover - would mean a modelling bug
+            raise RuntimeError(f"pool {cm.key}: no tail available for flight {fid}")
+        pref = ref_tail.get(fid)
+        tail = pref if pref in cands else min(cands, key=lambda t: (ready[t], t))
+        out[fid] = tail
+        where[tail] = r.arr_station
+        ready[tail] = int(r.arr_min) + turn
+    return out
+
+
+def _set_warm_start(
+    m: pyo.ConcreteModel, plan: Plan, flights: dict[int, object], owner: dict[str, str]
+) -> None:
     """Set the discrete variables of ``m`` to the choices in ``plan``."""
-    for v in (m.y, m.a, m.c):
+    for v in (m.x, m.a, m.c):
         for idx in v:
             v[idx].set_value(0)
     flown = set()
     for fid, tail in zip(plan.assignments["flight_id"], plan.assignments["tail"], strict=True):
-        if (tail, int(fid)) in m.Y:
-            m.y[tail, int(fid)].set_value(1)
+        key = (owner.get(tail), int(fid))
+        if key in m.X:
+            m.x[key].set_value(1)
             flown.add(int(fid))
     for fid in flights:
         m.u[fid].set_value(0 if fid in flown else 1)

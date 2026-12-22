@@ -70,3 +70,21 @@ def test_cold_start_reaches_same_optimum(small_scenario):
     warm = solve_window(small_scenario, s0, 0, 2, options=OPTS, warm_start=greedy)
     cold = solve_window(small_scenario, s0, 0, 2, options=OPTS)
     assert cold.info["objective"] == pytest.approx(warm.info["objective"], rel=1e-6)
+
+
+def test_pooling_is_exact(small_scenario):
+    """Pooling healthy tails must not change the optimum (no reference plan)."""
+    s0, _ = _stressed_state(small_scenario)
+    greedy, _ = greedy_plan(small_scenario, s0, 0, DAYS)
+    pooled = solve_window(small_scenario, s0, 0, DAYS, options=OPTS, warm_start=greedy)
+    full = solve_window(
+        small_scenario,
+        s0,
+        0,
+        DAYS,
+        options=MILPOptions(time_limit_s=60, mip_rel_gap=1e-6, pool_healthy=False),
+        warm_start=greedy,
+    )
+    assert pooled.info["n_critical"] < full.info["n_critical"]
+    assert pooled.info["objective"] == pytest.approx(full.info["objective"], rel=1e-6)
+    assert replay(small_scenario, pooled, s0).ok
