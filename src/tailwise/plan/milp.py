@@ -357,6 +357,11 @@ def solve_window(
     c_by_tail: dict[str, list[tuple[int, object]]] = defaultdict(list)
     for ck, d in c_keys:
         c_by_tail[ck].append((d, m.c[ck, d]))
+    # At most one C-check per tail per window (a second one is never useful, and this
+    # keeps the "C-check not scheduled" terminal penalty non-negative).
+    m.one_c = pyo.Constraint(
+        list(c_by_tail), rule=lambda m, t: sum(v for _, v in c_by_tail[t]) <= 1
+    )
     m.c_limit = pyo.ConstraintList()
     for ck, fid in x_keys:
         if not comms[ck].critical:

@@ -44,9 +44,22 @@ def _night_stop_flights(flights: pd.DataFrame, hub: str) -> set[int]:
 
 
 def greedy_plan(
-    scenario: Scenario, state0: FleetState, start_day: int, end_day: int
+    scenario: Scenario,
+    state0: FleetState,
+    start_day: int,
+    end_day: int,
+    a_used: dict[int, int] | None = None,
 ) -> tuple[Plan, FleetState]:
     """Plan days ``[start_day, end_day)`` greedily.
+
+    Args:
+        scenario: Scenario data.
+        state0: Fleet state at the start of ``start_day``.
+        start_day: First day to plan.
+        end_day: Day after the last day to plan.
+        a_used: Line-hangar slots already taken per night by checks planned elsewhere
+            (e.g. committed earlier). Heavy-hangar places taken by C-checks still
+            running are read from ``state0``.
 
     Returns:
         The plan and the fleet state after its last activity.
@@ -92,6 +105,11 @@ def greedy_plan(
     assignments: dict[int, str] = {}
     checks: list[dict[str, object]] = []
     c_load: dict[int, int] = defaultdict(int)
+    for st in state0.values():  # C-checks already running
+        if st.ready_min > start_day * MIN_PER_DAY and st.c_reset_day * MIN_PER_DAY == st.ready_min:
+            for d in range(start_day, st.c_reset_day):
+                c_load[d] += 1
+    a_taken = dict(a_used or {})
     by_day = {d: g for d, g in window.groupby("day")}
 
     for day in range(start_day, end_day):
@@ -119,7 +137,7 @@ def greedy_plan(
         # 2. A-checks, least interval left first.
         # Checks start between 00:00 and 06:00, i.e. on the night before ``day``.
         night = day - 1
-        used = 0
+        used = a_taken.get(night, 0)
         for tail in sorted(state, key=lambda t: a_left(state[t])):
             st = state[tail]
             if used >= scenario.a_slots(night):

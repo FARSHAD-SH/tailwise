@@ -56,6 +56,14 @@ def _slice(plan: Plan, day: int, flight_day: pd.Series) -> tuple[dict[int, str],
     return dict(zip(a["flight_id"], a["tail"], strict=True)), c.to_dict("records")
 
 
+def _a_used(checks: list[dict]) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for c in checks:
+        if c["check"] == "A":
+            out[c["day"]] = out.get(c["day"], 0) + 1
+    return out
+
+
 def _warm_start(
     scenario: Scenario,
     state: FleetState,
@@ -63,12 +71,14 @@ def _warm_start(
     window: int,
     prev: Plan | None,
     flight_day: pd.Series,
+    a_used: dict[int, int],
 ) -> Plan:
     """Previous window's plan for the overlapping days, greedy for the new last day.
 
-    Falls back to a fresh greedy plan if the previous plan does not replay cleanly.
+    ``a_used`` holds line-hangar slots already committed per night. Falls back to a fresh
+    greedy plan if the combined plan does not replay cleanly.
     """
-    fresh, _ = greedy_plan(scenario, state, day, day + window)
+    fresh, _ = greedy_plan(scenario, state, day, day + window, a_used=a_used)
     if prev is None or window < 2:
         return fresh
     asg: dict[int, str] = {}
@@ -81,12 +91,30 @@ def _warm_start(
     res = replay(scenario, head, state)
     if not res.ok:
         return fresh
-    tail_plan, _ = greedy_plan(scenario, res.final_state, day + window - 1, day + window)
+    used = dict(a_used)
+    for night, n in _a_used(checks).items():
+        used[night] = used.get(night, 0) + n
+    tail_plan, _ = greedy_plan(
+        scenario, res.final_state, day + window - 1, day + window, a_used=used
+    )
     asg.update(
         dict(zip(tail_plan.assignments["flight_id"], tail_plan.assignments["tail"], strict=True))
     )
     checks += tail_plan.checks.to_dict("records")
-    return Plan.from_records(day, day + window, asg, checks, planner="warm")
+    warm = Plan.from_records(day, day + window, asg, checks, planner="warm")
+    return warm if replay(scenario, warm, state).ok and _fits(scenario, warm, a_used) else fresh
+
+
+def _fits(scenario: Scenario, plan: Plan, a_used: dict[int, int]) -> bool:
+    """Return True if ``plan``'s A-checks plus committed ones respect every night's slots."""
+    used = dict(a_used)
+    for night, n in _a_used(plan.checks.to_dict("records")).items():
+        used[night] = used.get(night, 0) + n
+    return all(n <= scenario.a_slots(night) for night, n in used.items())
+
+
+def _n_cancelled(scenario: Scenario, plan: Plan, state: FleetState) -> int:
+    return len(replay(scenario, plan, state).cancelled)
 
 
 def run_rolling(
@@ -133,11 +161,11 @@ def run_rolling(
     for day in range(start_day, start_day + n_days):
         t0 = time.perf_counter()
         info: dict[str, object] = {}
+        committed_a = {day - 1: _a_used(committed_checks).get(day - 1, 0)}
         if planner == "baseline":
-            plan, _ = greedy_plan(scenario, state, day, day + window)
+            plan, _ = greedy_plan(scenario, state, day, day + window, a_used=committed_a)
         else:
-            warm = _warm_start(scenario, state, day, window, prev, flight_day)
-            used = sum(1 for c in committed_checks if c["check"] == "A" and c["day"] == day - 1)
+            warm = _warm_start(scenario, state, day, window, prev, flight_day, committed_a)
             try:
                 plan = solve_window(
                     scenario,
@@ -147,9 +175,14 @@ def run_rolling(
                     reference=prev,
                     options=opts,
                     warm_start=warm,
-                    a_used_prev_night=used,
+                    a_used_prev_night=committed_a[day - 1],
                 )
-                info = plan.info
+                info = dict(plan.info)
+                # Safeguard: never commit a plan that cancels more than its start did
+                # (e.g. if HiGHS rejected the starting plan and ran out of time).
+                if _n_cancelled(scenario, plan, state) > _n_cancelled(scenario, warm, state):
+                    info["status"] = f"kept warm start ({info['status']})"
+                    plan = warm
             except RuntimeError as exc:  # no feasible solution in time: keep warm plan
                 plan, info = warm, {"status": f"fallback: {exc}"}
         # Flights planned in both this window and the previous one, now on another tail.
